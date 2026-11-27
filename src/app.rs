@@ -1,3 +1,4 @@
+use crate::git::{GitState, GitWatcher};
 use crate::launcher::{self, LaunchRequest, RepoChoice, Workspace};
 use crate::limits::{self, Attribution, Limits};
 pub use crate::settings::Grouping;
@@ -142,6 +143,7 @@ pub struct LaunchForm {
 
 pub struct App {
     pub mode: Mode,
+    pub git: GitWatcher,
     /// Repos offered by the picker, computed when it opens.
     pub repo_choices: Vec<RepoChoice>,
     pub workspaces: Vec<Workspace>,
@@ -168,6 +170,7 @@ impl App {
     pub fn new(popup: bool) -> Self {
         Self {
             mode: Mode::Normal,
+            git: GitWatcher::spawn(),
             repo_choices: vec![],
             workspaces: launcher::load_workspaces(),
             pending_select: None,
@@ -236,6 +239,13 @@ impl App {
         }
         self.add_not_started();
         self.refresh_limits();
+        let dirs = self
+            .sessions
+            .values()
+            .filter(|s| s.shown(self.ended_window))
+            .filter_map(|s| s.cwd().map(PathBuf::from))
+            .collect();
+        self.git.watch(dirs);
         self.rebuild();
     }
 
@@ -427,6 +437,10 @@ impl App {
         for s in add {
             self.sessions.insert(s.id.clone(), s);
         }
+    }
+
+    pub fn git_state(&self, s: &Session) -> Option<GitState> {
+        self.git.get(std::path::Path::new(s.cwd()?))
     }
 
     pub fn workspace(&self, session_id: &str) -> Option<&Workspace> {

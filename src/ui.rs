@@ -1,4 +1,5 @@
 use crate::app::{App, Grouping, LaunchForm, Mode, Row, Session, Status, FIELDS};
+use crate::git::GitState;
 use crate::limits::Attribution;
 use crate::sources::ago;
 use crate::summary::Activity;
@@ -121,6 +122,43 @@ fn pct(p: Option<f64>) -> String {
     }
 }
 
+const GIT_COL: usize = 9;
+
+/// Compact working-tree state, right-aligned in a fixed column:
+/// `±3` changed/untracked files, `↑2` unpushed, `↓1` behind upstream,
+/// `∅` branch has no upstream, `✓` clean and in sync.
+fn git_spans(g: Option<&GitState>) -> Vec<Span<'static>> {
+    let Some(g) = g else { return vec![Span::raw(" ".repeat(GIT_COL))] };
+    let mut parts: Vec<Span<'static>> = vec![];
+    if g.dirty() {
+        parts.push(Span::raw(format!("±{}", g.changed + g.untracked)).yellow());
+    }
+    if g.upstream.is_none() {
+        parts.push(Span::raw("∅").magenta());
+    } else {
+        if g.ahead > 0 {
+            parts.push(Span::raw(format!("↑{}", g.ahead)).green());
+        }
+        if g.behind > 0 {
+            parts.push(Span::raw(format!("↓{}", g.behind)).red());
+        }
+    }
+    if parts.is_empty() {
+        parts.push(Span::raw("✓").dark_gray());
+    }
+    let mut spaced = vec![];
+    for (i, p) in parts.into_iter().enumerate() {
+        if i > 0 {
+            spaced.push(Span::raw(" "));
+        }
+        spaced.push(p);
+    }
+    let w: usize = spaced.iter().map(|p| p.width()).sum();
+    let mut out = vec![Span::raw(" ".repeat(GIT_COL.saturating_sub(w)))];
+    out.extend(spaced);
+    out
+}
+
 /// Fixed-width "5h · week" columns so they line up down the tree.
 fn contrib_spans(h5: Option<f64>, wk: Option<f64>) -> Vec<Span<'static>> {
     if h5.is_none() && wk.is_none() {
@@ -215,7 +253,9 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
                     };
                     (sum(|c| c.0), sum(|c| c.1))
                 });
-                ListItem::new(right_align(spans, contrib_spans(h5, wk), inner_width))
+                let mut right = vec![Span::raw(" ".repeat(GIT_COL))];
+                right.extend(contrib_spans(h5, wk));
+                ListItem::new(right_align(spans, right, inner_width))
             }
             Row::Session(id) => {
                 let s = &app.sessions[id];
@@ -229,7 +269,9 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
                     Span::styled(s.display_name(), name_style),
                     Span::raw(format!(" {when}")).dark_gray(),
                 ];
-                ListItem::new(right_align(left, contrib_spans(h5, wk), inner_width))
+                let mut right = git_spans(app.git_state(s).as_ref());
+                right.extend(contrib_spans(h5, wk));
+                ListItem::new(right_align(left, right, inner_width))
             }
         })
         .collect();
@@ -239,6 +281,7 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
     };
     let list = List::new(items)
         .block(Block::bordered().title(title).title_top(Line::from(vec![
+            Span::raw(format!("{:>w$}", "git", w = GIT_COL)).dark_gray(),
             Span::raw("   5h").cyan(),
             Span::raw("  week ").blue(),
         ]).right_aligned()))
@@ -305,6 +348,20 @@ fn detail_text(app: &App, s: &Session) -> Text<'static> {
         kv("cwd", s.cwd().unwrap_or_default().to_string()),
         kv("session", s.id.clone()),
     ]);
+    if let Some(g) = app.git_state(s) {
+        let mut v = vec![];
+        if g.dirty() {
+            v.push(format!("{} changed, {} untracked", g.changed, g.untracked));
+        } else {
+            v.push("clean".into());
+        }
+        match &g.upstream {
+            Some(u) if g.ahead + g.behind == 0 => v.push(format!("in sync with {u}")),
+            Some(u) => v.push(format!("↑{} ↓{} vs {u} (as of last fetch)", g.ahead, g.behind)),
+            None => v.push("no upstream (not pushed)".into()),
+        }
+        lines.push(kv("git", v.join(" · ")));
+    }
     if let Some(w) = app.workspace(&s.id) {
         lines.push(kv("worktree", format!("{} (from {})", w.worktree.display(), w.base)));
     }
