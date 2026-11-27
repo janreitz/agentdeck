@@ -1,0 +1,501 @@
+use crate::launcher::{self, LaunchRequest, RepoChoice, Workspace};
+use crate::limits::{self, Attribution, Limits};
+pub use crate::settings::Grouping;
+use crate::settings::Settings;
+use crate::sources::{self, LiveSession, RepoResolver};
+use crate::summary::{Activity, TranscriptTail};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Ordered by how much it wants your attention (lowest first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Status {
+    /// Launched by us, window open, but claude hasn't registered yet: usually
+    /// sitting on the folder-trust prompt or an error. Look at the window.
+    NotStarted,
+    /// Live, not busy, but a tool call is outstanding: most likely a permission prompt.
+    NeedsApproval,
+    /// Live, turn finished: waiting for your next prompt.
+    Idle,
+    Busy,
+    /// Process gone.
+    Ended,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::NotStarted => "not started",
+            Status::NeedsApproval => "needs approval",
+            Status::Idle => "your turn",
+            Status::Busy => "working",
+            Status::Ended => "ended",
+        }
+    }
+}
+
+const TRACK_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
+/// `~/.claude.json` is ~250KB; no need to re-read it every tick.
+const LIMITS_REFRESH: Duration = Duration::from_secs(10);
+
+pub struct Session {
+    pub id: String,
+    pub repo: String,
+    pub repo_root: Option<PathBuf>,
+    pub live: Option<LiveSession>,
+    pub tail: Option<TranscriptTail>,
+    /// `<session>/subagents/agent-*.jsonl`: their tokens count toward the limits too.
+    pub subagents: HashMap<PathBuf, TranscriptTail>,
+    pub mtime: Option<SystemTime>,
+    /// Placeholder for a launched workspace that hasn't shown up as a session yet.
+    pub not_started: Option<String>,
+}
+
+impl Session {
+    pub fn status(&self) -> Status {
+        if self.not_started.is_some() {
+            return Status::NotStarted;
+        }
+        let Some(live) = &self.live else { return Status::Ended };
+        let pending = self.tail.as_ref().is_some_and(|t| matches!(t.summary.activity(), Activity::InTool(_)));
+        match live.status.as_deref() {
+            Some("busy") => Status::Busy,
+            _ if pending => Status::NeedsApproval,
+            _ => Status::Idle,
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        let s = self.tail.as_ref().map(|t| &t.summary);
+        s.and_then(|s| s.title.clone())
+            .or_else(|| self.live.as_ref().and_then(|l| l.name.clone()))
+            .or_else(|| s.and_then(|s| s.last_prompt.clone()))
+            .or_else(|| self.not_started.clone())
+            .unwrap_or_else(|| self.id[..8.min(self.id.len())].to_string())
+    }
+
+    /// API-equivalent $ in `[from, to)`, including subagents.
+    pub fn spend_between(&self, from: i64, to: i64) -> f64 {
+        self.tail.iter().chain(self.subagents.values()).map(|t| t.summary.spend_between(from, to)).sum()
+    }
+
+    pub fn total_spend(&self) -> f64 {
+        self.spend_between(i64::MIN, i64::MAX)
+    }
+
+    pub fn shown(&self, ended_window: Duration) -> bool {
+        let has_content = self.tail.as_ref().is_some_and(|t| t.summary.last_activity.is_some());
+        self.live.is_some()
+            || self.not_started.is_some()
+            || (has_content && self.mtime.is_some_and(|m| m.elapsed().unwrap_or_default() < ended_window))
+    }
+
+    fn poll_subagents(&mut self) {
+        let Some(main) = self.tail.as_ref().map(|t| t.path.clone()) else { return };
+        let dir = main.with_extension("").join("subagents");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "jsonl") {
+                    self.subagents.entry(p.clone()).or_insert_with(|| TranscriptTail::new(&p));
+                }
+            }
+        }
+        for t in self.subagents.values_mut() {
+            let _ = t.poll();
+        }
+    }
+
+    pub fn cwd(&self) -> Option<&str> {
+        self.live.as_ref().map(|l| l.cwd.as_str()).or_else(|| self.tail.as_ref()?.summary.cwd.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Row {
+    Group(String),
+    Session(String),
+}
+
+pub struct Group {
+    pub key: String,
+    pub sessions: Vec<String>,
+    pub best: Status,
+}
+
+pub enum Mode {
+    Normal,
+    PickRepo { filter: String, selected: usize },
+    Launch(LaunchForm),
+}
+
+pub const FIELDS: [&str; 3] = ["name", "base", "prompt"];
+
+pub struct LaunchForm {
+    pub repo: RepoChoice,
+    /// name (= branch), base, initial prompt
+    pub fields: [String; 3],
+    pub focus: usize,
+    pub error: Option<String>,
+}
+
+pub struct App {
+    pub mode: Mode,
+    /// Repos offered by the picker, computed when it opens.
+    pub repo_choices: Vec<RepoChoice>,
+    pub workspaces: Vec<Workspace>,
+    /// Select this session as soon as it shows up (after a launch).
+    pending_select: Option<String>,
+    pub home: PathBuf,
+    pub sessions: HashMap<String, Session>,
+    pub settings: Settings,
+    /// Ended sessions stay in the tree this long.
+    pub ended_window: Duration,
+    pub limits: Option<Limits>,
+    pub five_hour: Option<Attribution>,
+    pub weekly: Option<Attribution>,
+    limits_read: Option<Instant>,
+    pub groups: Vec<Group>,
+    pub rows: Vec<Row>,
+    pub selected: usize,
+    pub popup: bool,
+    pub message: Option<String>,
+    repos: RepoResolver,
+}
+
+impl App {
+    pub fn new(popup: bool) -> Self {
+        Self {
+            mode: Mode::Normal,
+            repo_choices: vec![],
+            workspaces: launcher::load_workspaces(),
+            pending_select: None,
+            home: sources::claude_home(),
+            sessions: HashMap::new(),
+            settings: Settings::load(),
+            ended_window: Duration::from_secs(48 * 3600),
+            limits: None,
+            five_hour: None,
+            weekly: None,
+            limits_read: None,
+            groups: vec![],
+            rows: vec![],
+            selected: 0,
+            popup,
+            message: None,
+            repos: RepoResolver::default(),
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        let live: HashMap<String, LiveSession> =
+            sources::live_sessions(&self.home).into_iter().map(|l| (l.session_id.clone(), l)).collect();
+        // Track a full week so weekly-limit attribution sees every session in the window.
+        let recent = sources::recent_transcripts(&self.home, TRACK_WINDOW);
+
+        let mut wanted: HashMap<String, (Option<PathBuf>, Option<SystemTime>)> = HashMap::new();
+        for t in recent {
+            wanted.insert(t.session_id, (Some(t.path), Some(t.mtime)));
+        }
+        for (id, l) in &live {
+            let e = wanted.entry(id.clone()).or_insert((None, None));
+            if e.0.is_none() {
+                let p = sources::transcript_path(&self.home, &l.cwd, id);
+                e.1 = p.metadata().and_then(|m| m.modified()).ok();
+                e.0 = Some(p);
+            }
+        }
+        self.sessions.retain(|id, _| wanted.contains_key(id));
+
+        for (id, (path, mtime)) in wanted {
+            let s = self.sessions.entry(id.clone()).or_insert_with(|| Session {
+                id: id.clone(),
+                repo: String::new(),
+                repo_root: None,
+                live: None,
+                tail: None,
+                subagents: HashMap::new(),
+                mtime: None,
+                not_started: None,
+            });
+            s.live = live.get(&id).cloned();
+            s.mtime = mtime;
+            if let Some(p) = path.filter(|p| p.exists()) {
+                let tail = s.tail.get_or_insert_with(|| TranscriptTail::new(&p));
+                let _ = tail.poll();
+                s.poll_subagents();
+            }
+            if s.repo.is_empty() {
+                if let Some(cwd) = s.cwd().map(str::to_owned) {
+                    let r = self.repos.repo_for(&cwd);
+                    s.repo = r.name;
+                    s.repo_root = r.root;
+                }
+            }
+        }
+        self.add_not_started();
+        self.refresh_limits();
+        self.rebuild();
+    }
+
+    fn refresh_limits(&mut self) {
+        if self.limits_read.is_none_or(|t| t.elapsed() >= LIMITS_REFRESH) {
+            self.limits = limits::read();
+            self.limits_read = Some(Instant::now());
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let spend = |from, to| self.sessions.values().map(|s| s.spend_between(from, to)).sum::<f64>();
+        let attr = |w: Option<limits::Window>, l: &Limits| w.and_then(|w| Attribution::new(w, l.fetched_at, now, &spend));
+        (self.five_hour, self.weekly) = match &self.limits {
+            Some(l) => (attr(l.five_hour, l), attr(l.weekly, l)),
+            None => (None, None),
+        };
+    }
+
+    /// (5h points, weekly points) a session contributed to the current windows.
+    pub fn contribution(&self, s: &Session) -> (Option<f64>, Option<f64>) {
+        let pts = |a: &Option<Attribution>| {
+            a.as_ref().and_then(|a| a.points(s.spend_between(a.window.start, a.window.resets_at)))
+        };
+        (pts(&self.five_hour), pts(&self.weekly))
+    }
+
+    pub fn is_collapsed(&self, group: &str) -> bool {
+        self.settings.is_collapsed(group)
+    }
+
+    pub fn rebuild(&mut self) {
+        let selected_row = self.rows.get(self.selected).cloned();
+
+        let mut by_key: HashMap<String, Vec<&Session>> = HashMap::new();
+        for s in self.sessions.values() {
+            if !s.shown(self.ended_window) || (!self.settings.show_ended && s.live.is_none()) {
+                continue;
+            }
+            let key = match self.settings.grouping {
+                Grouping::Repo => if s.repo.is_empty() { "?".into() } else { s.repo.clone() },
+                Grouping::Status => s.status().label().to_string(),
+            };
+            by_key.entry(key).or_default().push(s);
+        }
+        let mut groups: Vec<(Group, Option<SystemTime>)> = by_key
+            .into_iter()
+            .map(|(key, mut ss)| {
+                ss.sort_by(|a, b| a.status().cmp(&b.status()).then(b.mtime.cmp(&a.mtime)));
+                let best = ss.iter().map(|s| s.status()).min().unwrap_or(Status::Ended);
+                let newest = ss.iter().filter_map(|s| s.mtime).max();
+                (Group { key, sessions: ss.iter().map(|s| s.id.clone()).collect(), best }, newest)
+            })
+            .collect();
+        // Groups wanting attention first, then most recently active.
+        groups.sort_by(|(a, an), (b, bn)| a.best.cmp(&b.best).then(bn.cmp(an)).then(a.key.cmp(&b.key)));
+        let groups: Vec<Group> = groups.into_iter().map(|(g, _)| g).collect();
+
+        self.rows.clear();
+        for g in &groups {
+            self.rows.push(Row::Group(g.key.clone()));
+            if !self.settings.is_collapsed(&g.key) {
+                self.rows.extend(g.sessions.iter().cloned().map(Row::Session));
+            }
+        }
+        self.groups = groups;
+        let pending = self.pending_select.as_ref().and_then(|id| self.rows.iter().position(|r| *r == Row::Session(id.clone())));
+        if pending.is_some() {
+            self.pending_select = None;
+        }
+        self.selected = pending
+            .or_else(|| selected_row.and_then(|r| self.rows.iter().position(|x| *x == r)))
+            .unwrap_or(self.selected)
+            .min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn group(&self, key: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.key == key)
+    }
+
+    pub fn selected_session(&self) -> Option<&Session> {
+        match self.rows.get(self.selected)? {
+            Row::Session(id) => self.sessions.get(id),
+            Row::Group(_) => None,
+        }
+    }
+
+    pub fn move_by(&mut self, d: isize) {
+        let n = self.rows.len() as isize;
+        if n > 0 {
+            self.selected = (self.selected as isize + d).clamp(0, n - 1) as usize;
+        }
+    }
+
+    pub fn selected_group_key(&self) -> Option<String> {
+        match self.rows.get(self.selected)? {
+            Row::Group(k) => Some(k.clone()),
+            Row::Session(id) => {
+                let s = self.sessions.get(id)?;
+                self.groups.iter().find(|g| g.sessions.contains(&s.id)).map(|g| g.key.clone())
+            }
+        }
+    }
+
+    pub fn collapse(&mut self) {
+        if let Some(k) = self.selected_group_key() {
+            self.settings.set_collapsed(&k, true);
+            self.settings.save();
+            self.rebuild();
+            self.selected = self.rows.iter().position(|r| matches!(r, Row::Group(g) if *g == k)).unwrap_or(0);
+        }
+    }
+
+    pub fn expand(&mut self) {
+        if let Some(Row::Group(k)) = self.rows.get(self.selected).cloned() {
+            self.settings.set_collapsed(&k, false);
+            self.settings.save();
+            self.rebuild();
+        }
+    }
+
+    pub fn toggle_grouping(&mut self) {
+        self.settings.grouping = match self.settings.grouping {
+            Grouping::Repo => Grouping::Status,
+            Grouping::Status => Grouping::Repo,
+        };
+        self.settings.save();
+        self.rebuild();
+    }
+
+    pub fn toggle_ended(&mut self) {
+        self.settings.show_ended = !self.settings.show_ended;
+        self.settings.save();
+        self.rebuild();
+    }
+
+    /// Switch the tmux client to the session's pane. Returns true on success.
+    pub fn jump(&mut self) -> bool {
+        let Some(s) = self.selected_session() else { return false };
+        // A launched workspace's window outlives claude (it drops into a shell), so
+        // fall back to its pane while that still exists.
+        let ws_pane = self
+            .workspace(&s.id)
+            .and_then(|w| w.tmux_pane.clone())
+            .filter(|p| std::process::Command::new("tmux").args(["display", "-p", "-t", p, ""]).status().is_ok_and(|st| st.success()));
+        let Some(pane) = s.live.as_ref().and_then(|l| l.tmux_pane()).map(str::to_owned).or(ws_pane) else {
+            self.message = Some(match &s.live {
+                Some(_) => "session isn't running in tmux".into(),
+                None => format!("ended — resume with: claude --resume {}", s.id),
+            });
+            return false;
+        };
+        let ok = std::process::Command::new("tmux")
+            .args(["switch-client", "-t", &pane, ";", "select-window", "-t", &pane, ";", "select-pane", "-t", &pane])
+            .status()
+            .is_ok_and(|st| st.success());
+        if !ok {
+            self.message = Some(format!("tmux couldn't switch to {pane}"));
+        }
+        ok
+    }
+}
+
+impl App {
+    /// Launched workspaces whose window is open but whose claude never registered.
+    fn add_not_started(&mut self) {
+        let pending: Vec<&Workspace> = self
+            .workspaces
+            .iter()
+            .filter(|w| !self.sessions.contains_key(&w.session_id) && w.tmux_pane.is_some())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let panes = sources::tmux_panes();
+        let mut add = vec![];
+        for w in pending {
+            if w.tmux_pane.as_ref().is_some_and(|p| panes.contains(p)) {
+                add.push(Session {
+                    id: w.session_id.clone(),
+                    repo: w.repo_root.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    repo_root: Some(w.repo_root.clone()),
+                    live: None,
+                    tail: None,
+                    subagents: HashMap::new(),
+                    mtime: None,
+                    not_started: Some(w.branch.clone()),
+                });
+            }
+        }
+        for s in add {
+            self.sessions.insert(s.id.clone(), s);
+        }
+    }
+
+    pub fn workspace(&self, session_id: &str) -> Option<&Workspace> {
+        self.workspaces.iter().find(|w| w.session_id == session_id)
+    }
+
+    /// Repos seen in sessions plus main checkouts under `settings.repo_dirs`,
+    /// most recently used first.
+    fn collect_repos(&self) -> Vec<RepoChoice> {
+        let mut by_root: HashMap<PathBuf, RepoChoice> = HashMap::new();
+        for s in self.sessions.values() {
+            let Some(root) = &s.repo_root else { continue };
+            let used = s.mtime.and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis());
+            let e = by_root.entry(root.clone()).or_insert_with(|| RepoChoice {
+                name: s.repo.clone(),
+                root: root.clone(),
+                last_used: None,
+            });
+            e.last_used = e.last_used.max(used);
+        }
+        let dirs: Vec<PathBuf> = self.settings.repo_dirs.iter().map(|d| crate::settings::expand_home(d)).collect();
+        for root in launcher::scan_repos(&dirs) {
+            let name = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            by_root.entry(root.clone()).or_insert(RepoChoice { name, root, last_used: None });
+        }
+        let mut v: Vec<RepoChoice> = by_root.into_values().collect();
+        v.sort_by(|a, b| b.last_used.cmp(&a.last_used).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        v
+    }
+
+    pub fn filtered_repos(&self, filter: &str) -> Vec<&RepoChoice> {
+        self.repo_choices.iter().filter(|r| launcher::fuzzy(filter, &r.name)).collect()
+    }
+
+    /// `n`: open the repo picker, preselecting the repo under the cursor.
+    pub fn start_launch(&mut self) {
+        self.repo_choices = self.collect_repos();
+        let current = match self.rows.get(self.selected) {
+            Some(Row::Session(id)) => self.sessions.get(id).and_then(|s| s.repo_root.clone()),
+            Some(Row::Group(k)) => self.group(k).and_then(|g| g.sessions.first()).and_then(|id| self.sessions[id].repo_root.clone()),
+            None => None,
+        };
+        let selected = current.and_then(|c| self.repo_choices.iter().position(|r| r.root == c)).unwrap_or(0);
+        self.mode = Mode::PickRepo { filter: String::new(), selected };
+    }
+
+    pub fn pick_repo(&mut self) {
+        let Mode::PickRepo { filter, selected } = &self.mode else { return };
+        let Some(repo) = self.filtered_repos(filter).get(*selected).map(|r| (*r).clone()) else { return };
+        let base = launcher::current_branch(&repo.root);
+        self.mode = Mode::Launch(LaunchForm { repo, fields: [String::new(), base, String::new()], focus: 0, error: None });
+    }
+
+    pub fn submit_launch(&mut self) {
+        let Mode::Launch(form) = &mut self.mode else { return };
+        let req = LaunchRequest {
+            repo: form.repo.clone(),
+            name: form.fields[0].clone(),
+            base: form.fields[1].clone(),
+            prompt: form.fields[2].clone(),
+        };
+        match launcher::launch(&req) {
+            Ok(ws) => {
+                self.message = Some(format!("launched {} in {} — ⏎ to jump once it shows up", ws.branch, ws.worktree.display()));
+                self.pending_select = Some(ws.session_id.clone());
+                self.workspaces.push(ws);
+                self.mode = Mode::Normal;
+            }
+            Err(e) => form.error = Some(format!("{e:#}")),
+        }
+    }
+}
