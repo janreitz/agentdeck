@@ -1,4 +1,5 @@
 mod app;
+mod cleanup;
 mod git;
 mod launcher;
 mod limits;
@@ -55,6 +56,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result
                     KeyCode::Char('e') => app.toggle_ended(),
                     KeyCode::Char('n') => app.start_launch(),
                     KeyCode::Char('r') => app.refresh(),
+                    KeyCode::Char('x') => app.start_end(false),
+                    KeyCode::Char('X') => app.start_end(true),
                     KeyCode::Enter => {
                         if app.jump() && app.popup {
                             return Ok(());
@@ -80,6 +83,11 @@ fn handle_form_key(app: &mut App, k: KeyEvent) {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match &mut app.mode {
         Mode::Normal => {}
+        Mode::Confirm(_) => match k.code {
+            KeyCode::Char('y') | KeyCode::Enter => app.confirm_end(),
+            KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Normal,
+            _ => {}
+        },
         Mode::PickRepo { filter, selected } => match k.code {
             KeyCode::Esc => app.mode = Mode::Normal,
             KeyCode::Enter => app.pick_repo(),

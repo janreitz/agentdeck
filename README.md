@@ -36,6 +36,8 @@ bind a display-popup -E -w 90% -h 85% "~/.cargo/bin/agentdeck --popup"
 | `h` `l` | collapse / expand group |
 | `⏎` | jump to the session's tmux pane (on an ended session: shows the `claude --resume` command) |
 | `n` | new session in a fresh worktree |
+| `x` | end the session: stop claude, close its agentdeck window (asks first) |
+| `X` | clean up: end it and remove its worktree (asks first) |
 | `g` | group by repo / by status |
 | `e` | show / hide ended sessions (last 48h) |
 | `r` | refresh now (it also refreshes every second) |
@@ -89,6 +91,17 @@ for a name, a base and an optional first prompt. agentdeck then:
    uses). If the repo doesn't ignore `.claude/worktrees/`, it adds it to the repo's local `.git/info/exclude`.
 2. Opens a background tmux window there running `claude --session-id <uuid> -n <name> [prompt]`. When claude
    exits, the window drops into a shell in the worktree.
+
+## Ending and cleaning up
+
+`x` stops claude (SIGTERM, then SIGKILL after 3s) and, for sessions agentdeck launched, closes their tmux
+window. The transcript stays, so `claude --resume <id>` still works.
+
+`X` does the same, then removes the session's worktree: the one agentdeck created, or any linked worktree
+the session runs in (e.g. from `claude --worktree`). Main checkouts are never removed. Before it does anything
+it lists what it will do and warns about uncommitted files (they are lost), unpushed commits and branches
+that were never pushed. The branch is deleted with `git branch -d`, so git keeps it if it isn't merged.
+`X` refuses while another live session works in the same worktree.
 
 ## Files
 

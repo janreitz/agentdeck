@@ -156,3 +156,7 @@ pub fn tmux_panes() -> std::collections::HashSet<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect())
         .unwrap_or_default()
 }
+
+pub fn pane_exists(pane: &str) -> bool {
+    Command::new("tmux").args(["display", "-p", "-t", pane, ""]).status().is_ok_and(|st| st.success())
+}

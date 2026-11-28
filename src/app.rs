@@ -1,3 +1,4 @@
+use crate::cleanup::{self, Worktree};
 use crate::git::{GitState, GitWatcher};
 use crate::launcher::{self, LaunchRequest, RepoChoice, Workspace};
 use crate::limits::{self, Attribution, Limits};
@@ -129,6 +130,22 @@ pub enum Mode {
     Normal,
     PickRepo { filter: String, selected: usize },
     Launch(LaunchForm),
+    Confirm(Confirm),
+}
+
+/// A pending `x` (end) / `X` (end + remove worktree), waiting for y/n.
+pub struct Confirm {
+    pub session_id: String,
+    pub title: String,
+    /// What will happen, then warnings (`true`).
+    pub lines: Vec<(String, bool)>,
+    pid: Option<u32>,
+    /// agentdeck-launched window to close.
+    pane: Option<String>,
+    /// Set for cleanup.
+    worktree: Option<Worktree>,
+    /// Dirty worktree: `git worktree remove --force`.
+    force: bool,
 }
 
 pub const FIELDS: [&str; 3] = ["name", "base", "prompt"];
@@ -385,10 +402,7 @@ impl App {
         let Some(s) = self.selected_session() else { return false };
         // A launched workspace's window outlives claude (it drops into a shell), so
         // fall back to its pane while that still exists.
-        let ws_pane = self
-            .workspace(&s.id)
-            .and_then(|w| w.tmux_pane.clone())
-            .filter(|p| std::process::Command::new("tmux").args(["display", "-p", "-t", p, ""]).status().is_ok_and(|st| st.success()));
+        let ws_pane = self.workspace_pane(&s.id);
         let Some(pane) = s.live.as_ref().and_then(|l| l.tmux_pane()).map(str::to_owned).or(ws_pane) else {
             self.message = Some(match &s.live {
                 Some(_) => "session isn't running in tmux".into(),
@@ -441,6 +455,11 @@ impl App {
 
     pub fn git_state(&self, s: &Session) -> Option<GitState> {
         self.git.get(std::path::Path::new(s.cwd()?))
+    }
+
+    /// The agentdeck-launched window's pane, while it still exists.
+    fn workspace_pane(&self, session_id: &str) -> Option<String> {
+        self.workspace(session_id).and_then(|w| w.tmux_pane.clone()).filter(|p| sources::pane_exists(p))
     }
 
     pub fn workspace(&self, session_id: &str) -> Option<&Workspace> {
@@ -511,5 +530,101 @@ impl App {
             }
             Err(e) => form.error = Some(format!("{e:#}")),
         }
+    }
+}
+
+impl App {
+    /// `x` / `X`: work out what ending (and, with `cleanup`, removing the
+    /// worktree of) the selected session involves and ask for confirmation.
+    pub fn start_end(&mut self, cleanup: bool) {
+        let Some(s) = self.selected_session() else { return };
+        let id = s.id.clone();
+        let pid = s.live.as_ref().map(|l| l.pid);
+        let pane = self.workspace_pane(&id);
+        let name = s.display_name();
+        let mut lines = vec![];
+        if let Some(p) = pid {
+            lines.push((format!("stop claude (pid {p})"), false));
+        }
+        if let Some(p) = &pane {
+            lines.push((format!("close its tmux window ({p})"), false));
+        }
+        let mut worktree = None;
+        let mut force = false;
+        if cleanup {
+            let wt = self.workspace(&id).map(|w| Worktree {
+                path: w.worktree.clone(),
+                repo_root: w.repo_root.clone(),
+                branch: Some(w.branch.clone()),
+            });
+            let wt = wt.or_else(|| s.cwd().and_then(|c| cleanup::linked_worktree(std::path::Path::new(c))));
+            let Some(wt) = wt else {
+                self.message = Some("not in a worktree — nothing to clean up (x ends the session)".into());
+                return;
+            };
+            let others: Vec<String> = self
+                .sessions
+                .values()
+                .filter(|o| o.id != id && o.live.is_some())
+                .filter(|o| o.cwd().is_some_and(|c| std::path::Path::new(c).starts_with(&wt.path)))
+                .map(|o| o.display_name())
+                .collect();
+            if !others.is_empty() {
+                self.message = Some(format!("another live session uses this worktree: {}", others.join(", ")));
+                return;
+            }
+            lines.push((format!("remove worktree {}", wt.path.display()), false));
+            if let Some(b) = &wt.branch {
+                lines.push((format!("delete branch {b} if it's merged, otherwise keep it"), false));
+            }
+            if let Some(g) = crate::git::status(&wt.path) {
+                if g.dirty() {
+                    force = true;
+                    lines.push((format!("{} changed + {} untracked files will be LOST", g.changed, g.untracked), true));
+                }
+                match &g.upstream {
+                    None => lines.push(("branch was never pushed".into(), true)),
+                    Some(u) if g.ahead > 0 => lines.push((format!("{} commits not pushed to {u}", g.ahead), true)),
+                    _ => {}
+                }
+            }
+            worktree = Some(wt);
+        } else if pid.is_none() && pane.is_none() {
+            self.message = Some("already ended (X removes its worktree)".into());
+            return;
+        }
+        let title = if cleanup { format!(" clean up {name} ") } else { format!(" end {name} ") };
+        self.mode = Mode::Confirm(Confirm { session_id: id, title, lines, pid, pane, worktree, force });
+    }
+
+    pub fn confirm_end(&mut self) {
+        let Mode::Confirm(c) = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
+        let mut notes = vec![];
+        if let Some(pid) = c.pid {
+            if let Err(e) = cleanup::stop_process(pid) {
+                self.message = Some(format!("{e:#}"));
+                return;
+            }
+            notes.push("session ended".to_string());
+        }
+        if let Some(p) = &c.pane {
+            cleanup::kill_pane(p);
+            notes.push("window closed".into());
+        }
+        if let Some(wt) = &c.worktree {
+            match cleanup::remove_worktree(wt, c.force) {
+                Ok(branch) => {
+                    notes.push("worktree removed".into());
+                    if !branch.is_empty() {
+                        notes.push(branch);
+                    }
+                    launcher::forget_workspace(&c.session_id);
+                    self.workspaces.retain(|w| w.session_id != c.session_id);
+                }
+                Err(e) => notes.push(format!("worktree not removed: {e:#}")),
+            }
+        }
+        self.message = Some(notes.join(" · "));
+        self.refresh();
     }
 }

@@ -1,4 +1,4 @@
-use crate::app::{App, Grouping, LaunchForm, Mode, Row, Session, Status, FIELDS};
+use crate::app::{App, Confirm, Grouping, LaunchForm, Mode, Row, Session, Status, FIELDS};
 use crate::git::GitState;
 use crate::limits::Attribution;
 use crate::sources::ago;
@@ -41,6 +41,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::Normal => {}
         Mode::PickRepo { filter, selected } => draw_picker(f, app, filter, *selected),
         Mode::Launch(form) => draw_form(f, form),
+        Mode::Confirm(c) => draw_confirm(f, c),
     }
 }
 
@@ -108,6 +109,20 @@ fn draw_form(f: &mut Frame, form: &LaunchForm) {
         lines.push(Line::from(format!("  {e}")).red());
     } else {
         lines.push(Line::from("  opens a new tmux window in this session; claude starts there").dark_gray());
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+}
+
+fn draw_confirm(f: &mut Frame, c: &Confirm) {
+    let h = c.lines.len() as u16 + 4;
+    let area = centered(f.area(), 72, h);
+    f.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(c.title.clone())
+        .title_bottom(Line::from(" y / ⏎ confirm  n / esc cancel ").dark_gray().centered());
+    let mut lines = vec![Line::raw("")];
+    for (text, warn) in &c.lines {
+        lines.push(if *warn { Line::from(format!(" ! {text}")).red().bold() } else { Line::from(format!(" · {text}")) });
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
 }
@@ -421,7 +436,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let line = match &app.message {
         Some(m) => Line::from(m.clone()).yellow(),
         None => Line::from(format!(
-            "j/k move  h/l fold  ⏎ jump  n new  g group  e {} ended  r refresh  q quit",
+            "j/k move  h/l fold  ⏎ jump  n new  x end  X clean up  g group  e {} ended  r refresh  q quit",
             if app.settings.show_ended { "hide" } else { "show" }
         ))
         .dark_gray(),

@@ -175,6 +175,13 @@ pub fn load_workspaces() -> Vec<Workspace> {
     std::fs::read_to_string(registry_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// Drops a cleaned-up workspace from the registry.
+pub fn forget_workspace(session_id: &str) {
+    let mut all = load_workspaces();
+    all.retain(|w| w.session_id != session_id);
+    save_workspaces(&all);
+}
+
 fn save_workspaces(all: &[Workspace]) {
     let p = registry_path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
