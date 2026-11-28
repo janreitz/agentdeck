@@ -1,4 +1,5 @@
 mod app;
+mod ci;
 mod cleanup;
 mod git;
 mod launcher;
@@ -10,7 +11,7 @@ mod summary;
 mod transcript;
 mod ui;
 
-use app::{App, Mode, FIELDS};
+use app::{App, Mode, FIELDS, MODEL_FIELD};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 
@@ -54,8 +55,12 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result
                     KeyCode::Char('h') | KeyCode::Left => app.collapse(),
                     KeyCode::Char('l') | KeyCode::Right => app.expand(),
                     KeyCode::Char('e') => app.toggle_ended(),
+                    KeyCode::Char('u') => app.show_links = !app.show_links,
                     KeyCode::Char('n') => app.start_launch(),
-                    KeyCode::Char('r') => app.refresh(),
+                    KeyCode::Char('r') => {
+                        app.ci.poke();
+                        app.refresh()
+                    }
                     KeyCode::Char('x') => app.start_end(false),
                     KeyCode::Char('X') => app.start_end(true),
                     KeyCode::Enter => {
@@ -109,6 +114,11 @@ fn handle_form_key(app: &mut App, k: KeyEvent) {
             }
             _ => {}
         },
+        Mode::Launch(form) if form.focus == MODEL_FIELD && matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')) => {
+            form.cycle_model(if k.code == KeyCode::Left { -1 } else { 1 });
+        }
+        // the selector takes no text
+        Mode::Launch(form) if form.focus == MODEL_FIELD && matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace) && !ctrl => {}
         Mode::Launch(form) => match k.code {
             KeyCode::Esc => app.start_launch(),
             KeyCode::Enter => app.submit_launch(),

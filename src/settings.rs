@@ -21,11 +21,22 @@ pub struct Settings {
     pub collapsed: BTreeMap<String, BTreeSet<String>>,
     /// Where to look for repos to launch into (direct children that are git repos).
     pub repo_dirs: Vec<String>,
+    /// Offered by the launch form after "default" (no `--model`): aliases or full model names.
+    pub models: Vec<String>,
+    /// Last model picked in the launch form; empty = default.
+    pub launch_model: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { grouping: Grouping::Repo, show_ended: true, collapsed: BTreeMap::new(), repo_dirs: vec!["~/projects".into()] }
+        Self {
+            grouping: Grouping::Repo,
+            show_ended: true,
+            collapsed: BTreeMap::new(),
+            repo_dirs: vec!["~/projects".into()],
+            models: ["fable", "opus", "sonnet", "haiku"].map(String::from).into(),
+            launch_model: String::new(),
+        }
     }
 }
 

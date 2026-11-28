@@ -54,6 +54,8 @@ pub struct LaunchRequest {
     pub name: String,
     pub base: String,
     pub prompt: String,
+    /// `--model`; empty = claude's default.
+    pub model: String,
 }
 
 /// One launched workspace, remembered for details and (later) cleanup.
@@ -131,6 +133,9 @@ pub fn launch(req: &LaunchRequest) -> Result<Workspace> {
 
     let session_id = new_uuid()?;
     let mut claude: Vec<&str> = vec!["claude", "--session-id", &session_id, "-n", &dir];
+    if !req.model.trim().is_empty() {
+        claude.extend(["--model", req.model.trim()]);
+    }
     if !req.prompt.trim().is_empty() {
         claude.push(req.prompt.trim());
     }

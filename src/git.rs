@@ -13,6 +13,8 @@ const INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GitState {
+    /// HEAD commit; None before the first commit.
+    pub oid: Option<String>,
     /// None when detached.
     pub branch: Option<String>,
     pub upstream: Option<String>,
@@ -24,6 +26,11 @@ pub struct GitState {
 }
 
 impl GitState {
+    /// The upstream's branch name on its remote (`origin/feat/x` → `feat/x`).
+    pub fn remote_branch(&self) -> Option<&str> {
+        self.upstream.as_deref()?.split_once('/').map(|(_, b)| b)
+    }
+
     pub fn dirty(&self) -> bool {
         self.changed + self.untracked > 0
     }
@@ -33,7 +40,9 @@ impl GitState {
 fn parse(out: &str) -> GitState {
     let mut s = GitState::default();
     for line in out.lines() {
-        if let Some(h) = line.strip_prefix("# branch.head ") {
+        if let Some(o) = line.strip_prefix("# branch.oid ") {
+            s.oid = (o != "(initial)").then(|| o.to_string());
+        } else if let Some(h) = line.strip_prefix("# branch.head ") {
             s.branch = (h != "(detached)").then(|| h.to_string());
         } else if let Some(u) = line.strip_prefix("# branch.upstream ") {
             s.upstream = Some(u.to_string());
@@ -122,6 +131,7 @@ mod tests {
                    2 R. N... 100644 100644 100644 a b R100 new.rs\told.rs\n\
                    ? notes.txt\n";
         let s = parse(out);
+        assert_eq!(s.oid.as_deref(), Some("abc"));
         assert_eq!(s.branch.as_deref(), Some("feat/x"));
         assert_eq!(s.upstream.as_deref(), Some("origin/feat/x"));
         assert_eq!((s.ahead, s.behind, s.changed, s.untracked), (2, 1, 2, 1));

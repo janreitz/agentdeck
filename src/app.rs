@@ -1,3 +1,4 @@
+use crate::ci::{CiKey, CiStatus, CiWatcher};
 use crate::cleanup::{self, Worktree};
 use crate::git::{GitState, GitWatcher};
 use crate::launcher::{self, LaunchRequest, RepoChoice, Workspace};
@@ -148,19 +149,33 @@ pub struct Confirm {
     force: bool,
 }
 
-pub const FIELDS: [&str; 3] = ["name", "base", "prompt"];
+pub const FIELDS: [&str; 4] = ["name", "base", "model", "prompt"];
+/// The field that's a selector (←/→) rather than text.
+pub const MODEL_FIELD: usize = 2;
 
 pub struct LaunchForm {
     pub repo: RepoChoice,
-    /// name (= branch), base, initial prompt
-    pub fields: [String; 3],
+    /// name (= branch), base, model (one of `models`, "" = default), initial prompt
+    pub fields: [String; 4],
+    /// "" (claude's default) first, then the configured models.
+    pub models: Vec<String>,
     pub focus: usize,
     pub error: Option<String>,
+}
+
+impl LaunchForm {
+    /// ←/→ on the model selector, wrapping around.
+    pub fn cycle_model(&mut self, by: isize) {
+        let n = self.models.len() as isize;
+        let cur = self.models.iter().position(|m| *m == self.fields[MODEL_FIELD]).unwrap_or(0) as isize;
+        self.fields[MODEL_FIELD] = self.models[(cur + by).rem_euclid(n) as usize].clone();
+    }
 }
 
 pub struct App {
     pub mode: Mode,
     pub git: GitWatcher,
+    pub ci: CiWatcher,
     /// Repos offered by the picker, computed when it opens.
     pub repo_choices: Vec<RepoChoice>,
     pub workspaces: Vec<Workspace>,
@@ -180,6 +195,8 @@ pub struct App {
     pub selected: usize,
     pub popup: bool,
     pub message: Option<String>,
+    /// `u`: spell out PR / run links so the terminal can make them clickable.
+    pub show_links: bool,
     repos: RepoResolver,
 }
 
@@ -188,6 +205,7 @@ impl App {
         Self {
             mode: Mode::Normal,
             git: GitWatcher::spawn(),
+            ci: CiWatcher::spawn(),
             repo_choices: vec![],
             workspaces: launcher::load_workspaces(),
             pending_select: None,
@@ -204,6 +222,7 @@ impl App {
             selected: 0,
             popup,
             message: None,
+            show_links: false,
             repos: RepoResolver::default(),
         }
     }
@@ -263,6 +282,17 @@ impl App {
             .filter_map(|s| s.cwd().map(PathBuf::from))
             .collect();
         self.git.watch(dirs);
+        let ci = self
+            .sessions
+            .values()
+            .filter(|s| s.shown(self.ended_window))
+            .filter_map(|s| {
+                let dir = PathBuf::from(s.cwd()?);
+                let branch = self.git.get(&dir)?.remote_branch()?.to_string();
+                Some(CiKey { repo: s.repo_root.clone().unwrap_or_else(|| dir.clone()), branch, dir })
+            })
+            .collect();
+        self.ci.watch(ci);
         self.rebuild();
     }
 
@@ -499,6 +529,14 @@ impl App {
         self.git.get(std::path::Path::new(s.cwd()?))
     }
 
+    /// CI of the branch the session's checkout is on (once it's pushed).
+    pub fn ci_state(&self, s: &Session) -> Option<CiStatus> {
+        let cwd = s.cwd()?;
+        let branch = self.git_state(s)?.remote_branch()?.to_string();
+        let repo = s.repo_root.clone().unwrap_or_else(|| PathBuf::from(cwd));
+        self.ci.get(&repo, &branch)
+    }
+
     /// The agentdeck-launched window's pane, while it still exists.
     fn workspace_pane(&self, session_id: &str) -> Option<String> {
         self.workspace(session_id).and_then(|w| w.tmux_pane.clone()).filter(|p| sources::pane_exists(p))
@@ -552,7 +590,16 @@ impl App {
         let Mode::PickRepo { filter, selected } = &self.mode else { return };
         let Some(repo) = self.filtered_repos(filter).get(*selected).map(|r| (*r).clone()) else { return };
         let base = launcher::current_branch(&repo.root);
-        self.mode = Mode::Launch(LaunchForm { repo, fields: [String::new(), base, String::new()], focus: 0, error: None });
+        let mut models = vec![String::new()];
+        models.extend(self.settings.models.iter().filter(|m| !m.trim().is_empty()).cloned());
+        let model = Some(self.settings.launch_model.clone()).filter(|m| models.contains(m)).unwrap_or_default();
+        self.mode = Mode::Launch(LaunchForm {
+            repo,
+            fields: [String::new(), base, model, String::new()],
+            models,
+            focus: 0,
+            error: None,
+        });
     }
 
     pub fn submit_launch(&mut self) {
@@ -561,13 +608,16 @@ impl App {
             repo: form.repo.clone(),
             name: form.fields[0].clone(),
             base: form.fields[1].clone(),
-            prompt: form.fields[2].clone(),
+            model: form.fields[MODEL_FIELD].clone(),
+            prompt: form.fields[3].clone(),
         };
         match launcher::launch(&req) {
             Ok(ws) => {
                 self.message = Some(format!("launched {} in {} — ⏎ to jump once it shows up", ws.branch, ws.worktree.display()));
                 self.pending_select = Some(ws.session_id.clone());
                 self.workspaces.push(ws);
+                self.settings.launch_model = req.model;
+                self.settings.save();
                 self.mode = Mode::Normal;
             }
             Err(e) => form.error = Some(format!("{e:#}")),
@@ -668,5 +718,28 @@ impl App {
         }
         self.message = Some(notes.join(" · "));
         self.refresh();
+    }
+}
+
+#[cfg(test)]
+mod launch_form_tests {
+    use super::*;
+
+    #[test]
+    fn model_selector_wraps_both_ways() {
+        let mut f = LaunchForm {
+            repo: RepoChoice { name: "r".into(), root: PathBuf::from("/r"), last_used: None },
+            fields: Default::default(),
+            models: ["", "fable", "opus"].map(String::from).into(),
+            focus: MODEL_FIELD,
+            error: None,
+        };
+        f.cycle_model(1);
+        assert_eq!(f.fields[MODEL_FIELD], "fable");
+        f.cycle_model(-1);
+        f.cycle_model(-1);
+        assert_eq!(f.fields[MODEL_FIELD], "opus");
+        f.cycle_model(1);
+        assert_eq!(f.fields[MODEL_FIELD], "");
     }
 }

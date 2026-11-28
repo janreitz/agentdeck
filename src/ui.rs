@@ -1,4 +1,5 @@
-use crate::app::{App, Confirm, Grouping, LaunchForm, Mode, Row, Session, Status, FIELDS};
+use crate::app::{App, Confirm, Grouping, LaunchForm, Mode, Row, Session, Status, FIELDS, MODEL_FIELD};
+use crate::ci::{CheckState, CiStatus};
 use crate::git::GitState;
 use crate::limits::Attribution;
 use crate::sources::ago;
@@ -78,7 +79,7 @@ fn draw_picker(f: &mut Frame, app: &App, filter: &str, selected: usize) {
 }
 
 fn draw_form(f: &mut Frame, form: &LaunchForm) {
-    let area = centered(f.area(), 72, 13);
+    let area = centered(f.area(), 72, 15);
     f.render_widget(Clear, area);
     let block = Block::bordered()
         .title(format!(" new session in {} ", form.repo.name))
@@ -87,19 +88,28 @@ fn draw_form(f: &mut Frame, form: &LaunchForm) {
     let hints = [
         format!("branch + worktree .claude/worktrees/{}", if dir.is_empty() { "<name>" } else { &dir }),
         "start point for the new branch".to_string(),
+        "←/→ to change; \"default\" passes no --model".to_string(),
         "optional; sent as the first message".to_string(),
     ];
     let mut lines = vec![Line::raw("")];
     for (i, label) in FIELDS.iter().enumerate() {
         let focused = i == form.focus;
         let marker = if focused { Span::raw("› ").cyan() } else { Span::raw("  ") };
-        let mut value = Span::raw(form.fields[i].clone());
-        if focused {
-            value = value.bold();
-        }
-        let mut spans = vec![marker, Span::raw(format!("{label:<8}")).dark_gray(), value];
-        if focused {
-            spans.push(Span::raw("▏").dark_gray());
+        let mut spans = vec![marker, Span::raw(format!("{label:<8}")).dark_gray()];
+        if i == MODEL_FIELD {
+            let m = &form.fields[i];
+            let value = if m.is_empty() { Span::raw("default").dark_gray() } else { Span::raw(m.clone()) };
+            let arrow = |a: &'static str| if focused { Span::raw(a).cyan() } else { Span::raw("  ") };
+            spans.extend([arrow("‹ "), if focused { value.bold() } else { value }, arrow(" ›")]);
+        } else {
+            let mut value = Span::raw(form.fields[i].clone());
+            if focused {
+                value = value.bold();
+            }
+            spans.push(value);
+            if focused {
+                spans.push(Span::raw("▏").dark_gray());
+            }
         }
         lines.push(Line::from(spans));
         lines.push(Line::from(format!("          {}", hints[i])).dark_gray());
@@ -171,6 +181,36 @@ fn git_spans(g: Option<&GitState>) -> Vec<Span<'static>> {
     let w: usize = spaced.iter().map(|p| p.width()).sum();
     let mut out = vec![Span::raw(" ".repeat(GIT_COL.saturating_sub(w)))];
     out.extend(spaced);
+    out
+}
+
+const CI_COL: usize = 6;
+
+fn check_style(st: CheckState) -> (&'static str, Style) {
+    match st {
+        CheckState::Failure => ("✗", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        CheckState::Pending => ("◌", Style::new().fg(Color::Yellow)),
+        CheckState::Success => ("✓", Style::new().fg(Color::Green)),
+        CheckState::Neutral => ("–", Style::new().fg(Color::DarkGray)),
+    }
+}
+
+/// `#12✓` (open PR and its checks) or just `✗` (latest runs on the branch),
+/// right-aligned in a fixed column.
+fn ci_spans(c: Option<&CiStatus>) -> Vec<Span<'static>> {
+    let mut parts = vec![];
+    if let Some(c) = c {
+        if let Some(pr) = c.pr.as_ref().filter(|p| p.state == "OPEN") {
+            parts.push(Span::raw(format!("#{}", pr.number)).dark_gray());
+        }
+        if let Some(st) = c.overall() {
+            let (sym, style) = check_style(st);
+            parts.push(Span::styled(sym, style));
+        }
+    }
+    let w: usize = parts.iter().map(|p| p.width()).sum();
+    let mut out = vec![Span::raw(" ".repeat(CI_COL.saturating_sub(w)))];
+    out.extend(parts);
     out
 }
 
@@ -268,7 +308,7 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
                     };
                     (sum(|c| c.0), sum(|c| c.1))
                 });
-                let mut right = vec![Span::raw(" ".repeat(GIT_COL))];
+                let mut right = vec![Span::raw(" ".repeat(GIT_COL + CI_COL))];
                 right.extend(contrib_spans(h5, wk));
                 ListItem::new(right_align(spans, right, inner_width))
             }
@@ -284,9 +324,16 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
                     Span::styled(s.display_name(), name_style),
                     Span::raw(format!(" {when}")).dark_gray(),
                 ];
+                let ci = app.ci_state(s);
                 let mut right = git_spans(app.git_state(s).as_ref());
+                right.extend(ci_spans(ci.as_ref()));
                 right.extend(contrib_spans(h5, wk));
-                ListItem::new(right_align(left, right, inner_width))
+                let mut lines = vec![right_align(left, right, inner_width)];
+                // own line, never truncated: the terminal only links what it sees
+                if let Some(url) = ci.as_ref().filter(|_| app.show_links).and_then(CiStatus::link) {
+                    lines.push(Line::from(vec![Span::raw("    "), Span::raw(url.to_string()).underlined()]));
+                }
+                ListItem::new(Text::from(lines))
             }
         })
         .collect();
@@ -297,6 +344,7 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items)
         .block(Block::bordered().title(title).title_top(Line::from(vec![
             Span::raw(format!("{:>w$}", "git", w = GIT_COL)).dark_gray(),
+            Span::raw(format!("{:>w$}", "ci", w = CI_COL)).dark_gray(),
             Span::raw("   5h").cyan(),
             Span::raw("  week ").blue(),
         ]).right_aligned()))
@@ -377,6 +425,9 @@ fn detail_text(app: &App, s: &Session) -> Text<'static> {
         }
         lines.push(kv("git", v.join(" · ")));
     }
+    if let Some(c) = app.ci_state(s) {
+        lines.extend(ci_lines(&c, app.git_state(s).and_then(|g| g.oid), app.show_links));
+    }
     if let Some(w) = app.workspace(&s.id) {
         lines.push(kv("worktree", format!("{} (from {})", w.worktree.display(), w.base)));
     }
@@ -432,12 +483,64 @@ fn detail_text(app: &App, s: &Session) -> Text<'static> {
     Text::from(lines)
 }
 
+fn short_sha(sha: &str) -> &str {
+    &sha[..7.min(sha.len())]
+}
+
+fn ci_lines(c: &CiStatus, head: Option<String>, links: bool) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    if let Some(pr) = &c.pr {
+        lines.push(kv("pr", format!("#{} {} · {}", pr.number, pr.state.to_lowercase(), pr.url)));
+    }
+    if c.checks.is_empty() {
+        lines.push(kv("ci", "no checks"));
+        return lines;
+    }
+    let mut summary = vec![];
+    for (st, label) in [
+        (CheckState::Failure, "failing"),
+        (CheckState::Pending, "running"),
+        (CheckState::Success, "passed"),
+        (CheckState::Neutral, "skipped"),
+    ] {
+        let n = c.count(st);
+        if n > 0 {
+            summary.push(format!("{n} {label}"));
+        }
+    }
+    let source = if c.from_pr { "PR checks" } else { "latest runs on branch" };
+    let mut head_note = String::new();
+    if let Some(sha) = &c.sha {
+        head_note = format!(" @{}", short_sha(sha));
+        if head.as_deref().is_some_and(|h| h != sha) {
+            head_note += " (not HEAD)";
+        }
+    }
+    let age = ago(std::time::SystemTime::now() - c.fetched.elapsed());
+    lines.push(kv("ci", format!("{} · {source}{head_note} · {age} ago", summary.join(", "))));
+    let mut checks: Vec<_> = c.checks.iter().collect();
+    checks.sort_by(|a, b| b.state.cmp(&a.state));
+    for ch in checks {
+        let (sym, style) = check_style(ch.state);
+        let mut v = vec![Span::raw(" ".repeat(11)), Span::styled(format!("{sym} "), style), Span::raw(ch.name.clone())];
+        if let Some(e) = &ch.event {
+            v.push(Span::raw(format!(" ({e})")).dark_gray());
+        }
+        lines.push(Line::from(v));
+        if let Some(u) = ch.url.as_ref().filter(|_| links) {
+            lines.push(Line::from(vec![Span::raw(" ".repeat(13)), Span::raw(u.clone()).underlined()]));
+        }
+    }
+    lines
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let line = match &app.message {
         Some(m) => Line::from(m.clone()).yellow(),
         None => Line::from(format!(
-            "j/k move  h/l fold  ⏎ jump/resume  n new  x end  X clean up  g group  e {} ended  r refresh  q quit",
-            if app.settings.show_ended { "hide" } else { "show" }
+            "j/k move  h/l fold  ⏎ jump/resume  n new  x end  X clean up  g group  e {} ended  u {} links  r refresh  q quit",
+            if app.settings.show_ended { "hide" } else { "show" },
+            if app.show_links { "hide" } else { "show" }
         ))
         .dark_gray(),
     };
