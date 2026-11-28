@@ -164,6 +164,56 @@ pub fn launch(req: &LaunchRequest) -> Result<Workspace> {
     Ok(ws)
 }
 
+/// True when the pane's foreground process is a plain shell (claude has exited).
+pub fn pane_at_shell(pane: &str) -> bool {
+    Command::new("tmux")
+        .args(["display", "-p", "-t", pane, "#{pane_current_command}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "sh" | "bash" | "zsh" | "fish" | "dash"))
+}
+
+/// Types `claude --resume <id>` into a pane that's sitting at a shell.
+pub fn resume_in_pane(pane: &str, session_id: &str) -> Result<()> {
+    let cmd = format!("claude --resume {session_id}");
+    let ok = Command::new("tmux")
+        .args(["send-keys", "-t", pane, "-l", &cmd, ";", "send-keys", "-t", pane, "Enter"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        bail!("tmux send-keys to {pane} failed");
+    }
+    Ok(())
+}
+
+/// New background tmux window in `cwd` running `claude --resume <id>`, dropping
+/// into a shell when claude exits (like `launch`). Returns the pane id.
+pub fn resume_in_window(cwd: &Path, session_id: &str, name: &str) -> Result<String> {
+    if std::env::var_os("TMUX").is_none() {
+        bail!("not running inside tmux");
+    }
+    let out = Command::new("tmux")
+        .args(["new-window", "-d", "-P", "-F", "#{pane_id}", "-n", name, "-c"])
+        .arg(cwd)
+        .args(["--", "sh", "-c", "\"$@\"; exec \"${SHELL:-sh}\"", "agentdeck", "claude", "--resume", session_id])
+        .output()
+        .context("running tmux")?;
+    if !out.status.success() {
+        bail!("tmux new-window: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Remembers the window a workspace's session now runs in (after a resume).
+pub fn set_workspace_pane(session_id: &str, pane: &str) {
+    let mut all = load_workspaces();
+    for w in all.iter_mut().filter(|w| w.session_id == session_id) {
+        w.tmux_pane = Some(pane.to_string());
+    }
+    save_workspaces(&all);
+}
+
 fn registry_path() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")

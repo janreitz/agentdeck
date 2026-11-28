@@ -397,27 +397,69 @@ impl App {
         self.rebuild();
     }
 
-    /// Switch the tmux client to the session's pane. Returns true on success.
+    /// Switch the tmux client to the session's pane, resuming it first if it
+    /// ended. Returns true on success.
     pub fn jump(&mut self) -> bool {
         let Some(s) = self.selected_session() else { return false };
+        if s.status() == Status::Ended {
+            return self.resume();
+        }
         // A launched workspace's window outlives claude (it drops into a shell), so
         // fall back to its pane while that still exists.
         let ws_pane = self.workspace_pane(&s.id);
         let Some(pane) = s.live.as_ref().and_then(|l| l.tmux_pane()).map(str::to_owned).or(ws_pane) else {
-            self.message = Some(match &s.live {
-                Some(_) => "session isn't running in tmux".into(),
-                None => format!("ended — resume with: claude --resume {}", s.id),
-            });
+            self.message = Some("session isn't running in tmux".into());
             return false;
         };
+        self.switch_to(&pane)
+    }
+
+    fn switch_to(&mut self, pane: &str) -> bool {
         let ok = std::process::Command::new("tmux")
-            .args(["switch-client", "-t", &pane, ";", "select-window", "-t", &pane, ";", "select-pane", "-t", &pane])
+            .args(["switch-client", "-t", pane, ";", "select-window", "-t", pane, ";", "select-pane", "-t", pane])
             .status()
             .is_ok_and(|st| st.success());
         if !ok {
             self.message = Some(format!("tmux couldn't switch to {pane}"));
         }
         ok
+    }
+
+    /// `claude --resume <id>` in the session's directory: in its agentdeck window
+    /// if that's sitting at a shell, else in a new window.
+    fn resume(&mut self) -> bool {
+        let Some(s) = self.selected_session() else { return false };
+        let id = s.id.clone();
+        let Some(cwd) = s.cwd().map(PathBuf::from) else {
+            self.message = Some("don't know where this session ran".into());
+            return false;
+        };
+        if !cwd.is_dir() {
+            self.message = Some(format!("{} is gone (cleaned up?) — can't resume there", cwd.display()));
+            return false;
+        }
+        let name = match self.workspace(&id) {
+            Some(w) => w.name.clone(),
+            None => format!("resume-{}", &id[..8.min(id.len())]),
+        };
+        let idle_pane = self.workspace_pane(&id).filter(|p| launcher::pane_at_shell(p));
+        let res = match idle_pane {
+            Some(p) => launcher::resume_in_pane(&p, &id).map(|_| p),
+            None => launcher::resume_in_window(&cwd, &id, &name),
+        };
+        match res {
+            Ok(pane) => {
+                if self.workspace(&id).is_some_and(|w| w.tmux_pane.as_deref() != Some(&pane)) {
+                    launcher::set_workspace_pane(&id, &pane);
+                    self.workspaces = launcher::load_workspaces();
+                }
+                self.switch_to(&pane)
+            }
+            Err(e) => {
+                self.message = Some(format!("resume failed: {e:#}"));
+                false
+            }
+        }
     }
 }
 

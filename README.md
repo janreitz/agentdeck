@@ -34,7 +34,7 @@ bind a display-popup -E -w 90% -h 85% "~/.cargo/bin/agentdeck --popup"
 | --- | --- |
 | `j` `k` / arrows | move |
 | `h` `l` | collapse / expand group |
-| `⏎` | jump to the session's tmux pane (on an ended session: shows the `claude --resume` command) |
+| `⏎` | jump to the session's tmux pane; on an ended session, resume it (`claude --resume`) and jump there |
 | `n` | new session in a fresh worktree |
 | `x` | end the session: stop claude, close its agentdeck window (asks first) |
 | `X` | clean up: end it and remove its worktree (asks first) |
@@ -102,6 +102,13 @@ the session runs in (e.g. from `claude --worktree`). Main checkouts are never re
 it lists what it will do and warns about uncommitted files (they are lost), unpushed commits and branches
 that were never pushed. The branch is deleted with `git branch -d`, so git keeps it if it isn't merged.
 `X` refuses while another live session works in the same worktree.
+
+## Resuming
+
+`⏎` on an ended session runs `claude --resume <id>` in the directory it ran in, keeping the session id, so
+the row turns live again. If agentdeck launched the session and its window is still sitting at a shell, the
+resume runs there. Otherwise a new tmux window opens. A session whose worktree was removed can't be resumed
+from the dashboard.
 
 ## Files
 

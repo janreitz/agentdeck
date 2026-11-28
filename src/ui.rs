@@ -436,7 +436,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let line = match &app.message {
         Some(m) => Line::from(m.clone()).yellow(),
         None => Line::from(format!(
-            "j/k move  h/l fold  ⏎ jump  n new  x end  X clean up  g group  e {} ended  r refresh  q quit",
+            "j/k move  h/l fold  ⏎ jump/resume  n new  x end  X clean up  g group  e {} ended  r refresh  q quit",
             if app.settings.show_ended { "hide" } else { "show" }
         ))
         .dark_gray(),
