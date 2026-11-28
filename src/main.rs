@@ -39,6 +39,12 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result
                     continue;
                 }
                 app.message = None;
+                if matches!(app.mode, Mode::Search { .. }) {
+                    if handle_search_key(app, k) {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if !matches!(app.mode, Mode::Normal) {
                     handle_form_key(app, k);
                     continue;
@@ -55,6 +61,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result
                     KeyCode::Char('l') | KeyCode::Right => app.expand(),
                     KeyCode::Char('e') => app.toggle_ended(),
                     KeyCode::Char('n') => app.start_launch(),
+                    KeyCode::Char('/') => app.start_search(),
                     KeyCode::Char('r') => app.refresh(),
                     KeyCode::Char('x') => app.start_end(false),
                     KeyCode::Char('X') => app.start_end(true),
@@ -77,12 +84,39 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result
     }
 }
 
+/// Keys while `/` search is open. Returns true to quit (jumped from the popup).
+fn handle_search_key(app: &mut App, k: KeyEvent) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Esc => app.end_search(),
+        KeyCode::Char('c') if ctrl => return true,
+        KeyCode::Enter => {
+            let jumped = app.selected_session().is_some() && app.jump();
+            app.end_search();
+            return jumped && app.popup;
+        }
+        KeyCode::Down | KeyCode::Tab => app.move_match(1),
+        KeyCode::Char('n') if ctrl => app.move_match(1),
+        KeyCode::Up | KeyCode::BackTab => app.move_match(-1),
+        KeyCode::Char('p') if ctrl => app.move_match(-1),
+        KeyCode::PageDown => app.move_match(10),
+        KeyCode::PageUp => app.move_match(-10),
+        KeyCode::Backspace => app.edit_search(|q| {
+            q.pop();
+        }),
+        KeyCode::Char('u') if ctrl => app.edit_search(String::clear),
+        KeyCode::Char(c) if !ctrl => app.edit_search(|q| q.push(c)),
+        _ => {}
+    }
+    false
+}
+
 /// Keys while the repo picker or launch form is open. Text input is literal, so
 /// navigation uses arrows/Tab/Ctrl-n/p rather than j/k.
 fn handle_form_key(app: &mut App, k: KeyEvent) {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match &mut app.mode {
-        Mode::Normal => {}
+        Mode::Normal | Mode::Search { .. } => {}
         Mode::Confirm(_) => match k.code {
             KeyCode::Char('y') | KeyCode::Enter => app.confirm_end(),
             KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Normal,
