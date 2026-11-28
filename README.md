@@ -35,6 +35,7 @@ bind a display-popup -E -w 90% -h 85% "~/.cargo/bin/agentdeck --popup"
 | `j` `k` / arrows | move |
 | `h` `l` | collapse / expand group |
 | `⏎` | jump to the session's tmux pane; on an ended session, resume it (`claude --resume`) and jump there |
+| `/` | find: fuzzy-filter the tree by title, repo or branch. Ended sessions are searched only while they're shown (`e`); collapsed groups open up for the search. `⏎` jumps to the match, `esc` leaves the cursor on it |
 | `n` | new session in a fresh worktree |
 | `x` | end the session: stop claude, close its agentdeck window (asks first) |
 | `X` | clean up: end it and remove its worktree (asks first) |

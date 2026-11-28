@@ -39,7 +39,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_detail(f, app, right);
     draw_footer(f, app, footer);
     match &app.mode {
-        Mode::Normal => {}
+        Mode::Normal | Mode::Search { .. } => {}
         Mode::PickRepo { filter, selected } => draw_picker(f, app, filter, *selected),
         Mode::Launch(form) => draw_form(f, form),
         Mode::Confirm(c) => draw_confirm(f, c),
@@ -337,10 +337,16 @@ fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
             }
         })
         .collect();
-    let title = match app.settings.grouping {
+    let mut title = match app.settings.grouping {
         Grouping::Repo => " sessions · by repo ",
         Grouping::Status => " sessions · by status ",
-    };
+    }
+    .to_string();
+    if let Mode::Search { .. } = app.mode {
+        let n = app.rows.iter().filter(|r| matches!(r, Row::Session(_))).count();
+        let scope = if app.settings.show_ended { "" } else { ", ended hidden" };
+        title += &format!("· {n} match{}{scope} ", if n == 1 { "" } else { "es" });
+    }
     let list = List::new(items)
         .block(Block::bordered().title(title).title_top(Line::from(vec![
             Span::raw(format!("{:>w$}", "git", w = GIT_COL)).dark_gray(),
@@ -535,10 +541,16 @@ fn ci_lines(c: &CiStatus, head: Option<String>, links: bool) -> Vec<Line<'static
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let line = match &app.message {
-        Some(m) => Line::from(m.clone()).yellow(),
-        None => Line::from(format!(
-            "j/k move  h/l fold  ⏎ jump/resume  n new  x end  X clean up  g group  e {} ended  u {} links  r refresh  q quit",
+    let line = match (&app.message, &app.mode) {
+        (_, Mode::Search { query }) => Line::from(vec![
+            Span::raw("/").cyan(),
+            Span::raw(query.clone()),
+            Span::raw("▏").dark_gray(),
+            Span::raw("  ↑↓ move  ⏎ jump/resume  esc done").dark_gray(),
+        ]),
+        (Some(m), _) => Line::from(m.clone()).yellow(),
+        (None, _) => Line::from(format!(
+            "j/k move  h/l fold  ⏎ jump/resume  / find  n new  x end  X clean up  g group  e {} ended  u {} links  r refresh  q quit",
             if app.settings.show_ended { "hide" } else { "show" },
             if app.show_links { "hide" } else { "show" }
         ))

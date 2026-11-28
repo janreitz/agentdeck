@@ -113,6 +113,12 @@ impl Session {
     pub fn cwd(&self) -> Option<&str> {
         self.live.as_ref().map(|l| l.cwd.as_str()).or_else(|| self.tail.as_ref()?.summary.cwd.as_deref())
     }
+
+    /// `/` search: fuzzy over the title, repo and branch.
+    pub fn matches(&self, query: &str) -> bool {
+        let branch = self.tail.as_ref().and_then(|t| t.summary.git_branch.as_deref()).unwrap_or_default();
+        [self.display_name().as_str(), &self.repo, branch].iter().any(|h| launcher::fuzzy(query, h))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -132,6 +138,8 @@ pub enum Mode {
     PickRepo { filter: String, selected: usize },
     Launch(LaunchForm),
     Confirm(Confirm),
+    /// `/`: the tree shows only matching sessions, collapsed groups opened up.
+    Search { query: String },
 }
 
 /// A pending `x` (end) / `X` (end + remove worktree), waiting for y/n.
@@ -322,12 +330,23 @@ impl App {
         self.settings.is_collapsed(group)
     }
 
+    fn search_query(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Search { query } => Some(query),
+            _ => None,
+        }
+    }
+
     pub fn rebuild(&mut self) {
         let selected_row = self.rows.get(self.selected).cloned();
+        let query = self.search_query().map(str::to_owned);
 
         let mut by_key: HashMap<String, Vec<&Session>> = HashMap::new();
         for s in self.sessions.values() {
             if !s.shown(self.ended_window) || (!self.settings.show_ended && s.live.is_none()) {
+                continue;
+            }
+            if query.as_deref().is_some_and(|q| !s.matches(q)) {
                 continue;
             }
             let key = match self.settings.grouping {
@@ -352,7 +371,7 @@ impl App {
         self.rows.clear();
         for g in &groups {
             self.rows.push(Row::Group(g.key.clone()));
-            if !self.settings.is_collapsed(&g.key) {
+            if query.is_some() || !self.settings.is_collapsed(&g.key) {
                 self.rows.extend(g.sessions.iter().cloned().map(Row::Session));
             }
         }
@@ -361,10 +380,51 @@ impl App {
         if pending.is_some() {
             self.pending_select = None;
         }
+        // A session that's now folded away (e.g. after a search): land on its group.
+        let fallback = |r: &Row| match r {
+            Row::Session(id) => groups_row(&self.groups, id).and_then(|k| self.rows.iter().position(|x| matches!(x, Row::Group(g) if *g == k))),
+            Row::Group(_) => None,
+        };
         self.selected = pending
-            .or_else(|| selected_row.and_then(|r| self.rows.iter().position(|x| *x == r)))
+            .or_else(|| selected_row.as_ref().and_then(|r| self.rows.iter().position(|x| x == r).or_else(|| fallback(r))))
             .unwrap_or(self.selected)
             .min(self.rows.len().saturating_sub(1));
+    }
+
+    /// `/`: start filtering the tree.
+    pub fn start_search(&mut self) {
+        self.mode = Mode::Search { query: String::new() };
+        self.rebuild();
+    }
+
+    /// Re-filter after the query changed and put the cursor on the first match.
+    pub fn edit_search(&mut self, f: impl FnOnce(&mut String)) {
+        let Mode::Search { query } = &mut self.mode else { return };
+        f(query);
+        self.rebuild();
+        self.selected = self.rows.iter().position(|r| matches!(r, Row::Session(_))).unwrap_or(0);
+    }
+
+    /// Leave search, keeping the cursor on the session it was on.
+    pub fn end_search(&mut self) {
+        self.mode = Mode::Normal;
+        self.rebuild();
+    }
+
+    /// Move between matches, skipping the group headers.
+    pub fn move_match(&mut self, d: isize) {
+        let sessions: Vec<usize> =
+            self.rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Session(_))).map(|(i, _)| i).collect();
+        let Some(cur) = sessions.iter().position(|&i| i >= self.selected) else {
+            if let Some(&last) = sessions.last() {
+                self.selected = last;
+            }
+            return;
+        };
+        // On a group header, `cur` is the session below it: moving down lands there.
+        let d = if sessions[cur] != self.selected && d > 0 { d - 1 } else { d };
+        let to = (cur as isize + d).clamp(0, sessions.len() as isize - 1) as usize;
+        self.selected = sessions[to];
     }
 
     pub fn group(&self, key: &str) -> Option<&Group> {
@@ -491,6 +551,10 @@ impl App {
             }
         }
     }
+}
+
+fn groups_row(groups: &[Group], session_id: &str) -> Option<String> {
+    groups.iter().find(|g| g.sessions.iter().any(|s| s == session_id)).map(|g| g.key.clone())
 }
 
 impl App {
@@ -741,5 +805,66 @@ mod launch_form_tests {
         assert_eq!(f.fields[MODEL_FIELD], "opus");
         f.cycle_model(1);
         assert_eq!(f.fields[MODEL_FIELD], "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, repo: &str, title: &str, live: bool) -> Session {
+        let mut tail = TranscriptTail::new("/nonexistent");
+        tail.summary.title = Some(title.into());
+        tail.summary.last_activity = Some("2026-01-01T00:00:00Z".into());
+        Session {
+            id: id.into(),
+            repo: repo.into(),
+            repo_root: None,
+            live: live.then(|| serde_json::from_value(serde_json::json!({"pid": 1, "sessionId": id, "cwd": "/"})).unwrap()),
+            tail: Some(tail),
+            subagents: HashMap::new(),
+            mtime: Some(SystemTime::now()),
+            not_started: None,
+        }
+    }
+
+    fn shown_sessions(app: &App) -> Vec<&str> {
+        app.rows.iter().filter_map(|r| if let Row::Session(id) = r { Some(id.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn search_filters_respects_ended_toggle_and_opens_collapsed_groups() {
+        let mut app = App::new(false);
+        app.settings = Settings::default();
+        app.sessions.clear();
+        for s in [
+            session("a", "agentdeck", "find in sessions", true),
+            session("b", "agentdeck", "git column", true),
+            session("c", "draftcad", "fix sessions export", false),
+        ] {
+            app.sessions.insert(s.id.clone(), s);
+        }
+        app.settings.set_collapsed("draftcad", true);
+        app.rebuild();
+        assert!(!shown_sessions(&app).contains(&"c"));
+
+        app.start_search();
+        app.edit_search(|q| q.push_str("sess"));
+        let mut got = shown_sessions(&app);
+        got.sort();
+        assert_eq!(got, ["a", "c"], "matches inside a collapsed group show up");
+        assert!(matches!(app.rows[app.selected], Row::Session(_)), "cursor on the first match");
+
+        app.edit_search(|q| q.push_str("exp"));
+        assert_eq!(shown_sessions(&app), ["c"]);
+        app.end_search();
+        assert_eq!(app.rows[app.selected], Row::Group("draftcad".into()), "cursor lands on the folded group");
+
+        app.settings.show_ended = false;
+        app.start_search();
+        app.edit_search(|q| q.push_str("sess"));
+        assert_eq!(shown_sessions(&app), ["a"], "hidden ended sessions stay hidden");
+        app.edit_search(|q| q.push_str("agentdeck"));
+        assert!(shown_sessions(&app).is_empty());
     }
 }
