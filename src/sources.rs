@@ -108,6 +108,11 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     if common.file_name().is_some_and(|n| n == ".git") { common.parent().map(Path::to_path_buf) } else { Some(common) }
 }
 
+/// `<repo>` for a path under `<repo>/.claude/worktrees/<name>`.
+fn worktree_parent(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|a| a.ends_with(".claude/worktrees")).and_then(|w| w.parent()?.parent())
+}
+
 /// Maps a cwd to the repo it belongs to. Worktrees resolve to their main repo
 /// via `git rev-parse --git-common-dir`. Results are cached.
 #[derive(Default)]
@@ -120,12 +125,16 @@ impl RepoResolver {
         if let Some(r) = self.cache.get(cwd) {
             return r.clone();
         }
-        let repo = match repo_root(Path::new(cwd)) {
+        let dir = Path::new(cwd);
+        // A removed worktree can't be asked anymore, but `.claude/worktrees/<name>`
+        // (the `claude --worktree` / agentdeck layout) still names its repo.
+        let root = repo_root(dir).or_else(|| worktree_parent(dir).and_then(repo_root));
+        let repo = match root {
             Some(root) => Repo {
                 name: root.file_name().map(|n| n.to_string_lossy().trim_end_matches(".git").to_string()).unwrap_or_default(),
                 root: Some(root),
             },
-            // Not a git repo (or a deleted worktree): fall back to the directory name.
+            // Not a git repo (or a deleted worktree elsewhere): fall back to the directory name.
             None => Repo {
                 name: Path::new(cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cwd.into()),
                 root: None,
@@ -159,4 +168,28 @@ pub fn tmux_panes() -> std::collections::HashSet<String> {
 
 pub fn pane_exists(pane: &str) -> bool {
     Command::new("tmux").args(["display", "-p", "-t", pane, ""]).status().is_ok_and(|st| st.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_worktree_resolves_to_its_repo() {
+        let root = std::env::temp_dir().join(format!("agentdeck-sources-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let ok = Command::new("git").arg("-C").arg(&root).args(["init", "-q"]).status().unwrap().success();
+        assert!(ok);
+        let gone = root.join(".claude/worktrees/gone/sub");
+        let repo = RepoResolver::default().repo_for(gone.to_str().unwrap());
+        assert_eq!(repo.root.as_deref(), Some(root.as_path()));
+        assert_eq!(repo.name, root.file_name().unwrap().to_string_lossy());
+
+        let stray = root.parent().unwrap().join("agentdeck-no-such-dir");
+        let repo = RepoResolver::default().repo_for(stray.to_str().unwrap());
+        assert_eq!((repo.name.as_str(), repo.root), ("agentdeck-no-such-dir", None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
