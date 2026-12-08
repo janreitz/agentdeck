@@ -32,8 +32,23 @@ pub fn linked_worktree(dir: &Path) -> Option<Worktree> {
     Some(Worktree { path: top, repo_root: root, branch })
 }
 
-fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+use crate::sources::pid_alive as alive;
+
+/// One `ps` column for the pid. `ps` rather than /proc, so it works on macOS too.
+fn ps_field(pid: u32, field: &str) -> String {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", &format!("{field}=")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Whether the pid's executable (Linux: name, macOS: full path) or argv[0] is claude.
+fn is_claude(pid: u32) -> bool {
+    let comm = ps_field(pid, "comm");
+    let args = ps_field(pid, "args");
+    let argv0 = args.split_whitespace().next().unwrap_or_default();
+    Path::new(&comm).file_name().is_some_and(|n| n == "claude") || argv0.contains("claude")
 }
 
 /// SIGTERM the claude process, escalating to SIGKILL after a few seconds.
@@ -42,10 +57,7 @@ pub fn stop_process(pid: u32) -> Result<()> {
     if !alive(pid) {
         return Ok(());
     }
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-    if comm.trim() != "claude" && !String::from_utf8_lossy(argv0).contains("claude") {
+    if !is_claude(pid) {
         bail!("pid {pid} isn't claude anymore");
     }
     let signal = |sig: &str| Command::new("kill").args([sig, &pid.to_string()]).status();

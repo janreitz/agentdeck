@@ -71,8 +71,8 @@ pub struct Workspace {
     pub tmux_pane: Option<String>,
 }
 
-fn new_uuid() -> Result<String> {
-    Ok(std::fs::read_to_string("/proc/sys/kernel/random/uuid").context("reading a uuid")?.trim().to_string())
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// Ensure `.claude/worktrees/` won't show up as untracked in the main checkout.
@@ -131,7 +131,7 @@ pub fn launch(req: &LaunchRequest) -> Result<Workspace> {
     ensure_ignored(root, &rel)?;
     git(root, &["worktree", "add", "-b", name, &rel, base])?;
 
-    let session_id = new_uuid()?;
+    let session_id = new_uuid();
     let mut claude: Vec<&str> = vec!["claude", "--session-id", &session_id, "-n", &dir];
     if !req.model.trim().is_empty() {
         claude.extend(["--model", req.model.trim()]);

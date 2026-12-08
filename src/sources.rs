@@ -38,8 +38,16 @@ impl LiveSession {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+/// Signal 0 checks the pid exists without signalling it. EPERM means it exists
+/// but belongs to someone else.
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false; // 0 and negatives address process groups
+    }
+    // SAFETY: signal 0 only checks for existence, nothing is delivered.
+    let ok = unsafe { libc::kill(pid, 0) } == 0;
+    ok || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub fn live_sessions(home: &Path) -> Vec<LiveSession> {
@@ -173,6 +181,18 @@ pub fn pane_exists(pane: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_alive_sees_own_and_foreign_processes() {
+        assert!(pid_alive(std::process::id()));
+        assert!(pid_alive(1)); // launchd/init: EPERM, still alive
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(u32::MAX));
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_alive(pid));
+    }
 
     #[test]
     fn removed_worktree_resolves_to_its_repo() {
